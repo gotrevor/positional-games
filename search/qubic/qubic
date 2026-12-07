@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Wrapper: `./qubic test [pytest args]` runs the suite; anything else goes to the release binary.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "${1:-}" == "test" ]]; then
+  shift
+  cargo build --release -q --manifest-path "$here/Cargo.toml"
+  cc -O2 -o "$here/tools/check_cert" "$here/tools/check_cert.c"
+  exec uv run --with pytest pytest "$here/tests" "$@"
+fi
+exec "$here/target/release/qubic" "$@"

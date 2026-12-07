@@ -1,2 +1,6 @@
 .lake/
 Results/Data9x9.lean
+search/*/target/
+search/snaky/core/target/
+search/qubic/tools/check_cert
+__pycache__/
