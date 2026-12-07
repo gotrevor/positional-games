@@ -1,5 +1,9 @@
 import PositionalGames.Breaker.Check
 
+-- Lean 4.36 resolves `==` / list membership on `Nat` and `UInt8` through order-package
+-- instances that depend on `Classical.choice`; keep the decidable-equality instances.
+attribute [local instance high] instBEqOfDecidableEq instLawfulBEq
+
 /-!
 # Bitmask semantics for the Breaker checker
 
