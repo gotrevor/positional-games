@@ -1,10 +1,18 @@
 # positional-games
 
-Lean 4 proofs about Maker-Breaker positional games.  First result: **Snaky loses on 9 × 9.**
-
 [ Written by Claude (Anthropic) at Trevor Morris's direction; the proofs are machine-produced and the Lean statements are the evidence. ]
 
-## The result
+Lean 4 proofs about positional games.  Results: **Snaky loses on 9 × 9**, and **X wins Qubic** (4 × 4 × 4 tic-tac-toe) from either opening.
+
+| Result | Lean | Note |
+|---|---|---|
+| Snaky loses on 9 × 9 (Maker-Breaker, Maker first) | `Snaky.snaky_loses_9x9` | below, and [snaky-9x9.md](https://github.com/gotrevor/snaky-15x15/blob/main/docs/notes/snaky-9x9.md) |
+| X wins Qubic, wherever X opens | `Qubic.x_wins_any_first_move`, `Qubic.x_wins_qubic` | [qubic.md](docs/notes/qubic.md) |
+| Snaky: handicap wins on small boards; the open boards 10 × 10 to 14 × 14 | statements only, [`Results/SnakyFrontier.lean`](Results/SnakyFrontier.lean) | [snaky-search.md](docs/notes/snaky-search.md) |
+
+The programs that found the certificates are in [`search/`](search/) (`search/snaky`, `search/qubic`).
+
+## Snaky on 9 × 9
 
 ```lean
 theorem Snaky.snaky_loses_9x9 : Snaky.LosesOn9x9
@@ -26,6 +34,7 @@ In the achievement game for Harary's Snaky hexomino on the empty 9 × 9 board, w
 ```sh
 lake build                                  # library, 8 × 9 instance (a few seconds), checker controls
 scripts/gen-9x9.sh && lake build Results9x9 # 9 × 9: fetch + hash-check the certificate, then about 20 minutes, ~3.2 GB
+scripts/build-qubic.sh                      # Qubic: 35 certificate modules, a few at a time (~2.5 GB each)
 ```
 
 `Snaky.snaky_loses_8x9` is the same pipeline on an 8 × 9 board, and [`Results/Controls.lean`](Results/Controls.lean) proves that the checker rejects three corrupted certificates.

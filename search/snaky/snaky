@@ -1,0 +1,1782 @@
+#!/usr/bin/env -S uv run --quiet --with python-sat python3
+"""snaky: provers + checker for weak polyomino achievement games (Harary's generalized tic-tac-toe).
+
+  snaky white R C [--shape snaky] [--depth D] [--beam K] [--first CELL] [--timeout S] [--out F]
+      Search for a White (breaker) win: tree of White replies with paving leaves.
+      --first CELL (e.g. d2): only Black's first move CELL; the certificate then starts from
+      the position after Black's CELL and White's chosen reply.
+  snaky black R C --shape NAME [--moves K] [--handicap CELLS] [--timeout S] [--out F]
+      Search for a Black (maker) win within K Black moves (relevance zones + pass children).
+  snaky check CERT.json        Independent checker (checker/check.py, shares no search code).
+  snaky reps R C               Black's first moves up to board symmetry.
+  snaky merge CERT... --out F [--black ..] [--white ..]
+                               Join White certificates, each starting from the base position plus
+                               one Black move and White's reply, into one White certificate for
+                               the base position (Black moves left out must be covered by the
+                               checker's symmetry rule R3); then `snaky check F`.
+  snaky info R C [--shape S]   Placement / symmetry counts.
+  snaky kappa R C [--shape S] [--black c,..] [--white c,..]
+                               kappa: fewest extra White stones before a paving exists.
+  snaky selfplay R C [--white steal|hsp|vcf] [--games N] [--temp T] [--jobs J] [--out F.jsonl]
+                               Heuristic self-play (src/heur.py): Black greedy + VCF vs a White
+                               policy.  Untrusted, except each game's first Black VCF, whose
+                               certificate goes to --cert-dir and through the checker.
+  snaky vcf R C [--black c,..] [--white c,..] [--depth D] [--out F]
+                               Sound VCF search (continuous fives) from a position, Black to move.
+  snaky frontier GAMES.jsonl [--game I] [--d D] [--per S] [--cert-dir DIR]
+                               For each Black-won game, walk back from the end and find the
+                               earliest Black-to-move position with a lambda-search proof
+                               (src/lam.py); every proof goes through the checker.
+  snaky lam R C [--black c,..] [--white c,..] [--level L] [--depth D] [--beam K] [--out F]
+                               Lambda-search proof of a Black win from a position, Black to move
+                               (handicap positions: --black only).  Prints the support's bbox.
+  snaky shrink CERT --out F    Move a Black certificate onto the bounding box of its support (the
+                               smallest board it can be valid on); then `snaky check F`.
+  snaky root R C --first CELL --pass CERT [--black ..] [--white ..] [--level L] [--depth D] [--per S] [--jobs J]
+             [--dir DIR] [--out F]
+                               Assemble a Black win from the EMPTY board: Black plays CELL; White's
+                               zone = supp(PASS) (PASS = a Black proof from {CELL}, Black to move);
+                               one Rust lambda proof per White reply, up to the symmetries fixing
+                               CELL.  Resumable: proved replies are kept in DIR.
+  snaky solve R C [--black ..] [--white ..] [--leaf S] [--split-depth K] [--jobs J]
+             [--cache DIR] [--out F]
+                               Recursive: try a direct Rust lambda proof (S seconds); on failure pick
+                               the Black move whose level-2 pass proof has the smallest White zone
+                               and solve every zone reply (up to symmetry) the same way, K levels
+                               deep, J solver processes at once.  Every proved position is cached
+                               in DIR (any snaky-cert-v1 file there is reused by its position).
+  snaky test [PYTEST ARGS]     Run the persistent test suite (tests/).
+
+Exit codes: 0 = proved (or VALID), 1 = not proved within limits, 2 = usage, 3 = hard timeout.
+Cells are named like HSP: column letter + row number, a1 = bottom-left; index = (row-1)*C + col.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "src"))
+
+
+def parse_cell(s, C):
+    s = s.strip()
+    if s.isdigit():
+        return int(s)
+    col = ord(s[0].lower()) - ord('a')
+    row = int(s[1:]) - 1
+    return row * C + col
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def hard_timeout(sec):
+    def bang():
+        print("HARD TIMEOUT", flush=True)
+        os._exit(3)
+    t = threading.Timer(sec, bang)
+    t.daemon = True
+    t.start()
+
+
+def cmd_white(a):
+    from game import Board, shape_cells
+    from white import WhiteProver, Timeout
+    bd = Board(a.R, a.C, shape_cells(a.shape))
+    hard_timeout(a.timeout + 30)
+    t0 = time.time()
+    if a.engine == "pns":
+        from pns import PNSProver
+        pr = PNSProver(bd, beam=a.beam, timeout=a.timeout, log=log)
+        if a.oracle:
+            pr.set_oracle(a.oracle)
+        if a.checkpoint:
+            # re-entrant: saved every --checkpoint-every s and on SIGTERM/timeout, resumed on rerun
+            import signal
+
+            def _term(*_):
+                pr.stop = True
+            signal.signal(signal.SIGTERM, _term)
+            pr.set_checkpoint(a.checkpoint, a.checkpoint_every, a.checkpoint_overhead)
+    else:
+        pr = WhiteProver(bd, beam=a.beam, timeout=a.timeout, log=log, budget=a.budget,
+                         sat_reset=a.sat_reset)
+        pr.set_wide(a.wide or a.beam, a.wide_levels)
+        if a.value:
+            if bd.R != bd.C:
+                print("--value needs a square board")
+                return 2
+            pr.set_value(a.value, a.value_pool)
+        if a.zone:
+            lv, dp, sc = a.zone.split(",")
+            pr.set_zone(int(lv), int(dp), float(sc), a.zone_beam or a.beam)
+        if a.report:
+            pr.set_report(a.report, a.report_plies)
+        if a.cards:
+            if a.shape != "snaky":
+                print("--cards needs the snaky shape")
+                return 2
+            from cards import CardIndex
+            ix = CardIndex(bd.R, bd.C, libs=a.cards.split(","), log=log)
+            pr.set_lost(ix.covers, a.cards_pool)
+        if a.mix:
+            pr.set_mix(a.mix)
+        if a.oracle:
+            pr.set_oracle(a.oracle)
+        if a.policy:
+            pr.set_policy(a.policy)
+        if a.audit:
+            pr.set_audit(a.audit)
+            if a.audit_dump:
+                pr.set_audit_dump(a.audit_dump)
+
+    def finish(status):
+        if a.engine == "id" and a.report:
+            pr.report_status = status
+            pr.write_report()
+    B0 = W0 = 0
+    try:
+        if a.first and a.engine == "pns":
+            b = parse_cell(a.first, bd.C)
+            B0 = 1 << b
+            res = None
+            for d in range(max(1, a.min_depth), a.depth + 1):
+                td = time.time()
+                res = pr.prove_first(b, d)
+                log(f"first {bd.name(b)} depth {d}: {'PROVED' if res else 'no proof'} "
+                    f"({time.time() - td:.1f}s, {pr.stats['expanded']} expanded, "
+                    f"{pr.stats['nodes']} nodes, kappa_prune={pr.stats['kappa_prune']}, "
+                    f"{pr.oracle.calls} SAT calls [{pr.oracle.summary()}])")
+                if res:
+                    break
+            if res is None:
+                print(f"NOT PROVED first={bd.name(b)} depth<={a.depth} {time.time() - t0:.1f}s")
+                return 1
+            w, root = res
+            W0 = 0 if w is None else 1 << w
+            depth = d
+        elif a.first:
+            b = parse_cell(a.first, bd.C)
+            B0 = 1 << b
+            res = None
+            pr.path = [b]
+            for d in range(max(1, a.min_depth), a.depth + 1):
+                Bn, U, live = pr.normalize(B0, 0)
+                core = pr.oracle.query(U & ~B0, live, allow_w=True, budget=a.budget)
+                if core[0] == "sat":
+                    w, prs = core[1], pr.prune(core[2], core[1], live)
+                    res = (w, pr.mk(("pave", prs)))
+                else:
+                    pr.begin_iter(d)
+                    res = pr.solveW(Bn, U, live, d, core[1], b) if d >= 1 else None
+                log(f"  stats {pr.stats}")
+                log(f"first {bd.name(b)} depth {d}: {'PROVED' if res else 'no proof'} "
+                    f"({time.time() - t0:.1f}s, {pr.stats['bnodes']} B-nodes, "
+                    f"{pr.oracle.calls} SAT calls [{pr.oracle.summary()}])")
+                pr.write_report()
+                if res:
+                    break
+            if res is None:
+                finish("not proved")
+                print(f"NOT PROVED first={bd.name(b)} depth<={a.depth} {time.time() - t0:.1f}s")
+                return 1
+            w, root = res
+            W0 = 0 if w is None else 1 << w
+            depth = d
+        else:
+            B0 = _parse_cells(a.black, bd.C) if a.black else 0
+            W0 = _parse_cells(a.white, bd.C) if a.white else 0
+            root, depth = pr.prove(B0, W0, a.depth, a.min_depth)
+            if root is None:
+                finish("not proved")
+                print(f"NOT PROVED depth<={a.depth} {time.time() - t0:.1f}s")
+                return 1
+    except Timeout:
+        finish("timeout")
+        print(f"TIMEOUT {time.time() - t0:.1f}s bnodes={pr.stats['bnodes']} sat={pr.oracle.calls}")
+        return 1
+    finish("proved")
+    cert = pr.export(root, B0, W0)
+    if a.out:
+        with open(a.out, "w") as fh:
+            json.dump(cert, fh, separators=(",", ":"))
+    extra = ""
+    if a.first:
+        extra = f" first={bd.name(B0.bit_length() - 1)} reply=" + (
+            bd.name(W0.bit_length() - 1) if W0 else "pass")
+    print(f"WHITE WINS {a.R}x{a.C} {a.shape} depth={depth}{extra} nodes={len(cert['nodes'])} "
+          f"bnodes={pr.stats['bnodes']} sat={pr.oracle.calls} {time.time() - t0:.1f}s")
+    return 0
+
+
+def cmd_black(a):
+    from game import Board, shape_cells
+    from black import BlackProver, Timeout
+    bd = Board(a.R, a.C, shape_cells(a.shape))
+    hard_timeout(a.timeout + 30)
+    B0 = 0
+    for s in (a.handicap.split(",") if a.handicap else []):
+        B0 |= 1 << parse_cell(s, bd.C)
+    t0 = time.time()
+    pr = BlackProver(bd, timeout=a.timeout, log=log)
+    try:
+        r = pr.prove(B0, 0, a.moves)
+    except Timeout:
+        print(f"TIMEOUT {time.time() - t0:.1f}s nodes={pr.stats['nodes']}")
+        return 1
+    if r is None:
+        print(f"NOT PROVED within {a.moves} moves {time.time() - t0:.1f}s nodes={pr.stats['nodes']}")
+        return 1
+    root, used = r
+    cert = pr.export(root, B0, 0)
+    if a.out:
+        with open(a.out, "w") as fh:
+            json.dump(cert, fh, separators=(",", ":"))
+    print(f"BLACK WINS {a.R}x{a.C} {a.shape} moves={used} nodes={len(cert['nodes'])} "
+          f"searched={pr.stats['nodes']} {time.time() - t0:.1f}s")
+    return 0
+
+
+def cmd_info(a):
+    from game import Board, shape_cells
+    bd = Board(a.R, a.C, shape_cells(a.shape))
+    reps = sorted({min(p[c] for p in bd.perms) for c in range(bd.N)})
+    print(f"board={a.R}x{a.C} shape={a.shape} cells={len(bd.shape)} placements={len(bd.placements)} "
+          f"symmetries={len(bd.perms)} first_move_reps={len(reps)}")
+    return 0
+
+
+def cmd_kappa(a):
+    """kappa = fewest extra White stones after which the free cells admit a paving."""
+    from game import Board, shape_cells
+    from white import PavingOracle
+    bd = Board(a.R, a.C, shape_cells(a.shape))
+    hard_timeout(a.timeout)
+    B = W = 0
+    for c in (a.black.split(",") if a.black else []):
+        B |= 1 << parse_cell(c, bd.C)
+    for c in (a.white.split(",") if a.white else []):
+        W |= 1 << parse_cell(c, bd.C)
+    live = [j for j, p in enumerate(bd.placements) if not p & W]
+    if any(bd.placements[j] & B == bd.placements[j] for j in live):
+        print("BLACK HAS WON (kappa undefined)")
+        return 1
+    k, ws, prs, exact = PavingOracle(bd).kappa(bd.full & ~B & ~W, live)
+    if k is None:
+        print("kappa > kmax")
+        return 1
+    print(f"kappa={k} stones={','.join(bd.name(c) for c in ws) or '-'} "
+          f"pairs={' '.join(bd.name(x) + '-' + bd.name(y) for x, y in sorted(prs))}")
+    return 0
+
+
+def _parse_cells(spec, C):
+    m = 0
+    for c in (spec.split(",") if spec else []):
+        m |= 1 << parse_cell(c, C)
+    return m
+
+
+def cmd_vcf(a):
+    from game import Board, shape_cells
+    from heur import Game, VCF, vcf_cert
+    bd = Board(a.R, a.C, shape_cells(a.shape))
+    hard_timeout(a.timeout)
+    g = Game(bd)
+    B, W = _parse_cells(a.black, bd.C), _parse_cells(a.white, bd.C)
+    for c in bd.cells(B):
+        g.play(c, 1)
+    for c in bd.cells(W):
+        g.play(c, 2)
+    if g.black_won():
+        print("BLACK HAS WON")
+        return 1
+    v = VCF(g, a.nodes)
+    line = v.solve(a.depth)
+    if line is None:
+        print(f"NO VCF depth<={a.depth} nodes={v.nodes}")
+        return 1
+    cert = vcf_cert(g, line)
+    if a.out:
+        with open(a.out, "w") as fh:
+            json.dump(cert, fh, separators=(",", ":"))
+    steps = []
+    for it in line:
+        if it[0] == "five":
+            steps.append(f"{bd.name(it[1])}>{bd.name(it[2])}")
+        elif it[0] == "win":
+            steps.append(f"{bd.name(it[1])}#")
+        else:
+            steps.append(f"{bd.name(it[1])}!{bd.name(it[2])}/{bd.name(it[4])}")
+    print(f"VCF len={len(line)} line={' '.join(steps)} nodes={v.nodes}")
+    return 0
+
+
+def core_binary():
+    """Path to the Rust core (core/), building it if missing or older than its source.
+    SNAKY_CORE overrides the path (tests use it to stand in a failing core)."""
+    if os.environ.get("SNAKY_CORE"):
+        return os.environ["SNAKY_CORE"]
+    core = os.path.join(HERE, "core")
+    exe = os.path.join(core, "target", "release", "snaky-core")
+    src = os.path.join(core, "src", "main.rs")
+    if not os.path.exists(exe) or os.path.getmtime(exe) < os.path.getmtime(src):
+        subprocess.run(["cargo", "build", "--release", "--quiet"], cwd=core, check=True)
+    return exe
+
+
+def cmd_lam(a):
+    from game import Board, shape_cells
+    bd = Board(a.R, a.C, shape_cells(a.shape))
+    if a.engine == "rust":
+        B, W = _parse_cells(a.black, bd.C), _parse_cells(a.white, bd.C)
+        cmd = [core_binary(), "lam", str(a.R), str(a.C),
+               "--shape", ";".join(f"{x},{y}" for x, y in bd.shape),
+               "--black", ",".join(map(str, bd.cells(B))), "--white", ",".join(map(str, bd.cells(W))),
+               "--level", str(a.level), "--depth", str(a.depth), "--beam", str(a.beam),
+               "--vcf-depth", str(a.vcf_depth), "--timeout", str(a.timeout),
+               "--pass-min", str(a.pass_min), "--tt-bits", str(a.tt_bits),
+               "--reuse", "1" if a.reuse else "0", "--killer", "1" if a.killer else "0"]
+        if a.out:
+            cmd += ["--out", a.out]
+        return subprocess.call(cmd)
+    from heur import Game
+    from lam import Lam
+    hard_timeout(a.timeout + 30)
+    g = Game(bd)
+    B, W = _parse_cells(a.black, bd.C), _parse_cells(a.white, bd.C)
+    for c in bd.cells(B):
+        g.play(c, 1)
+    for c in bd.cells(W):
+        g.play(c, 2)
+    t0 = time.time()
+    pr = Lam(g, vcf_depth=a.vcf_depth, beam=a.beam, timeout=a.timeout)
+    res = None
+    for d in range(0, a.depth + 1):
+        for n in range(0, min(a.level, d) + 1):
+            p = pr.solve(n, d)
+            if p is not None:
+                res = ((n, d), p)
+                break
+        log(f"depth {d}: {'PROVED' if res else 'no proof'} ({time.time() - t0:.1f}s, "
+            f"{pr.stats['provB']} nodes)")
+        if res or time.time() - t0 > a.timeout:
+            break
+    if res is None:
+        print(f"NO PROOF level<={a.level} depth<={a.depth} {time.time() - t0:.1f}s "
+              f"nodes={pr.stats['provB']}")
+        return 1
+    (n, d), p = res
+    cert = pr.cert(p)
+    S = pr.supp(p)
+    rows, cols = [x // bd.C for x in S], [x % bd.C for x in S]
+    if a.out:
+        with open(a.out, "w") as fh:
+            json.dump(cert, fh, separators=(",", ":"))
+    print(f"BLACK WINS level={n} depth={d} nodes={len(cert['nodes'])} "
+          f"bbox={max(rows) - min(rows) + 1}x{max(cols) - min(cols) + 1} "
+          f"first={bd.name(p[1]) if p[0] == 'move' else 'vcf'} {time.time() - t0:.1f}s "
+          f"searched={pr.stats['provB']}")
+    return 0
+
+
+def _selfplay_one(args):
+    R, C, shape, seed, kw = args
+    from game import Board, shape_cells
+    from heur import play_game
+    bd = Board(R, C, shape_cells(shape))
+    return play_game(bd, seed=seed, **kw)
+
+
+def cmd_selfplay(a):
+    from multiprocessing import Pool
+    hard_timeout(a.timeout)
+    kw = dict(black=a.black, white=a.white, temp=a.temp, vcf_depth=a.vcf_depth,
+              vcf_nodes=a.vcf_nodes, black_base=a.black_base, lam_level=a.lam_level,
+              lam_depth=a.lam_depth, lam_beam=a.lam_beam, lam_time=a.lam_time,
+              black_lam=(a.black_level if a.black_level is not None else a.lam_level,
+                         a.black_depth if a.black_depth is not None else a.lam_depth))
+    jobs = [(a.R, a.C, a.shape, a.seed + i, kw) for i in range(a.games)]
+    t0 = time.time()
+    recs = []
+    out = open(a.out, "a") if a.out else None
+    if a.cert_dir:
+        os.makedirs(a.cert_dir, exist_ok=True)
+    with Pool(a.jobs) as pool:
+        for r in pool.imap_unordered(_selfplay_one, jobs):
+            for kind in ("vcf", "lost"):
+                cert = r.pop(f"{kind}_cert", None)
+                if cert is not None and a.cert_dir:
+                    path = os.path.join(a.cert_dir,
+                                        f"{kind}-{a.R}x{a.C}-{a.white}-s{r['seed']}.json")
+                    with open(path, "w") as fh:
+                        json.dump(cert, fh, separators=(",", ":"))
+                    r[f"{kind}_cert_file"] = path
+            r.update(rows=a.R, cols=a.C, shape=a.shape, white=a.white, black=a.black, temp=a.temp,
+                     lam=[a.lam_level, a.lam_depth], black_lam=list(kw["black_lam"]))
+            recs.append(r)
+            if out:
+                out.write(json.dumps(r) + "\n")
+                out.flush()
+    bw = [r for r in recs if r["winner"] == "black"]
+    vc = [r["vcf_ply"] // 2 + 1 for r in recs if "vcf_ply" in r]
+    lo = [r["lost_ply"] // 2 + 1 for r in recs if "lost_ply" in r]
+    bm = sorted(r["black_moves"] for r in bw)
+    print(f"SELFPLAY {a.R}x{a.C} {a.shape} white={a.white} temp={a.temp} games={len(recs)} "
+          f"black_wins={len(bw)} vcf_games={len(vc)} "
+          f"black_moves_to_win={bm[len(bm) // 2] if bm else '-'}(median) "
+          f"min={bm[0] if bm else '-'} vcf_at_black_move_min={min(vc) if vc else '-'} "
+          f"lam_refuted_at_black_move_min={min(lo) if lo else '-'} "
+          f"{time.time() - t0:.1f}s")
+    return 0
+
+
+def cmd_frontier(a):
+    from game import Board, shape_cells
+    from heur import Game
+    from lam import Lam, Timeout
+    recs = [json.loads(l) for l in open(a.games) if l.strip()]
+    if a.game is not None:
+        recs = [recs[a.game]]
+    for gi, r in enumerate(recs):
+        if r["winner"] != "black":
+            continue
+        bd = Board(r["rows"], r["cols"], shape_cells(r["shape"]))
+        moves = r["moves"]
+        bplies = [i for i, (c, w) in enumerate(moves) if w == 1]
+        best = None
+        t0 = time.time()
+        for m in range(len(bplies) - 1, -1, -1):
+            g = Game(bd)
+            for c, w in moves[:bplies[m]]:
+                g.play(c, w)
+            pr = Lam(g, vcf_depth=a.vcf_depth, beam=a.beam, timeout=a.per)
+            try:
+                res = pr.prove(a.level, a.d)
+            except Timeout:
+                res = None
+            if res is None:
+                log(f"  game seed={r['seed']} black move {m + 1}: no proof (level<={a.level} depth<={a.d})")
+                if m + 1 < (best[0] if best else 99) - a.slack:
+                    break
+                continue
+            (lv, d), proof = res
+            cert = pr.cert(proof)
+            best = (m + 1, d, len(cert["nodes"]))
+            log(f"  game seed={r['seed']} black move {m + 1}: PROVED level={lv} depth={d} nodes={len(cert['nodes'])}")
+            if a.cert_dir:
+                os.makedirs(a.cert_dir, exist_ok=True)
+                path = os.path.join(a.cert_dir, f"lam-{bd.R}x{bd.C}-s{r['seed']}-m{m + 1}.json")
+                with open(path, "w") as fh:
+                    json.dump(cert, fh, separators=(",", ":"))
+        print(f"FRONTIER {bd.R}x{bd.C} seed={r['seed']} white={r.get('white')} "
+              f"won_at_black_move={len(bplies)} "
+              f"earliest_proved_black_move={best[0] if best else '-'} "
+              f"d={best[1] if best else '-'} nodes={best[2] if best else '-'} "
+              f"{time.time() - t0:.1f}s", flush=True)
+    return 0
+
+
+def cmd_transfer(a):
+    """Translate a Black certificate (citations included) by --shift onto an R x C board, after
+    the source board's symmetry --sym (0 = identity)."""
+    c = _load_cert(a.cert)
+    dr, dc = map(int, a.shift.split(","))
+    sym = list(range(c["rows"] * c["cols"]))
+    if a.sym:                            # a symmetry of the source board first, then the shift
+        from game import Board
+        sym = Board(c["rows"], c["cols"], [tuple(p) for p in c["shape"]]).perms[a.sym]
+    perm = {}
+    for x0 in range(c["rows"] * c["cols"]):
+        x = sym[x0]
+        r, q = x // c["cols"] + dr, x % c["cols"] + dc
+        if 0 <= r < a.R and 0 <= q < a.C:
+            perm[x0] = r * a.C + q
+    try:
+        path = _sym_copy(perm, a.cert, a.dir, dims=(a.R, a.C))
+        if a.out:
+            _citing_copy(path, a.out)
+        print(path)
+    except OffBoard as e:
+        print(f"off the window: a Black cell ({int(e.args[0])}) leaves the {a.R}x{a.C} board")
+        return 1
+    return 0
+
+
+def cmd_shrink(a):
+    """Translate a Black certificate onto its support's bounding box.
+
+    Sound because a Black certificate only mentions cells in its support: deleting stones
+    outside it and the board around it changes no node's check (zones are explicit, every
+    zone node here has a pass child).  The checker re-verifies the result from scratch."""
+    import gzip
+    opener = gzip.open if a.cert.endswith(".gz") else open
+    with opener(a.cert, "rt") as fh:
+        c = json.load(fh)
+    if c["claim"] != "black":
+        print("only Black certificates")
+        return 2
+    C, nodes = c["cols"], c["nodes"]
+    S, seen, stack = set(), set(), [c["root"]]
+    while stack:
+        i = stack.pop()
+        if i in seen:
+            continue
+        seen.add(i)
+        n = nodes[i]
+        if "play" in n:
+            S.add(n["play"])
+            stack.append(n["next"])
+        elif "won" in n:
+            S.update(n["won"])
+        else:
+            S.update(n["zone"])
+            stack.extend(ch for _, ch in n["replies"])
+            if n.get("pass") is not None:
+                stack.append(n["pass"])
+    r0, c0 = min(x // C for x in S), min(x % C for x in S)
+    R2 = max(x // C for x in S) - r0 + 1
+    C2 = max(x % C for x in S) - c0 + 1
+
+    def m(x):
+        return (x // C - r0) * C2 + (x % C - c0)
+
+    out = []
+    for n in nodes:
+        if "play" in n:
+            out.append({"play": m(n["play"]), "next": n["next"]})
+        elif "won" in n:
+            out.append({"won": [m(x) for x in n["won"]]})
+        else:
+            out.append({"zone": [m(x) for x in n["zone"]],
+                        "replies": [[m(w), ch] for w, ch in n["replies"]], "pass": n.get("pass")})
+    c2 = dict(c, rows=R2, cols=C2, nodes=out,
+              black=[m(x) for x in c["black"] if x in S], white=[m(x) for x in c["white"] if x in S])
+    opener = gzip.open if a.out.endswith(".gz") else open
+    with opener(a.out, "wt") as fh:
+        json.dump(c2, fh, separators=(",", ":"))
+    print(f"SHRUNK {c['rows']}x{c['cols']} -> {R2}x{C2} black={len(c2['black'])} "
+          f"white={len(c2['white'])} (dropped {len(c['black']) - len(c2['black'])} black, "
+          f"{len(c['white']) - len(c2['white'])} white outside the support)")
+    return 0
+
+
+def _load_cert(path):
+    import gzip
+    opener = gzip.open if path.endswith(".gz") else open
+    with opener(path, "rt") as fh:
+        return json.load(fh)
+
+
+def _dominates(old, new):
+    """Failure record `old` is at least as strong as `new` in every respect (so `new` adds
+    nothing): split budget, leaf time and depth, table size, tries, and candidate set."""
+    if old is None:
+        return False
+    return old["k"] >= new["k"] and old["leaf"] >= new["leaf"] and old["level"] == new["level"] \
+        and old["depth"] >= new["depth"] and old.get("tt", 0) >= new.get("tt", 0) \
+        and old.get("tries", 2) >= new.get("tries", 2) \
+        and old.get("oai", False) >= new.get("oai", False) \
+        and old.get("jump", False) >= new.get("jump", False)
+
+
+def jump_cells(bd, B, W):
+    """Free cells at Chebyshev distance exactly 3 from a Black stone x that share a placement
+    with x containing no White stone: the 3-cell jumps of OpenAI's strategy (e.g. h11 after f8)."""
+    wm = 0
+    for w in W:
+        wm |= 1 << w
+    occ = set(B) | set(W)
+    out = set()
+    for x in B:
+        for j in bd.cell_pl[x]:
+            p = bd.placements[j]
+            if p & wm:
+                continue
+            for c in range(bd.N):
+                if p >> c & 1 and c not in occ and max(abs(c // bd.C - x // bd.C),
+                                                        abs(c % bd.C - x % bd.C)) == 3:
+                    out.add(c)
+    return sorted(out)
+
+
+def _cert_supp(c):
+    nodes, S, seen, stack = c["nodes"], set(), set(), [c["root"]]
+    while stack:
+        i = stack.pop()
+        if i in seen:
+            continue
+        seen.add(i)
+        n = nodes[i]
+        if "play" in n:
+            S.add(n["play"])
+            stack.append(n["next"])
+        elif "won" in n:
+            S.update(n["won"])
+        else:
+            S.update(n["zone"])
+            stack.extend(ch for _, ch in n["replies"])
+            if n.get("pass") is not None:
+                stack.append(n["pass"])
+    return S
+
+
+def _cite(path, citing_out):
+    """A citation node for certificate `path`, relative to the citing file's directory."""
+    import hashlib
+    raw = open(path, "rb").read()
+    rel = os.path.relpath(os.path.abspath(path), os.path.dirname(os.path.abspath(citing_out)))
+    return {"cite": rel, "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _citing_copy(path, dest):
+    """Write at `dest` a one-node certificate citing `path` (keeps relative citations valid)."""
+    c = _load_cert(path)
+    cert = {k: c[k] for k in ("format", "claim", "rows", "cols", "shape", "black", "white")}
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+    cert.update(root=0, nodes=[_cite(path, dest)])
+    with open(dest, "w") as fh:
+        json.dump(cert, fh, separators=(",", ":"))
+
+
+class OffBoard(Exception):
+    pass
+
+
+def _sym_copy(perm, src, out_dir, memo=None, dims=None):
+    """Write the image of Black certificate `src` under the cell permutation `perm` (a board
+    symmetry) into OUT_DIR/<key>.json, citations transformed recursively; return its path.  An
+    existing file for the image position is reused (any valid certificate for it will do).
+
+    With dims=(R, C), `perm` is a dict from old cells to cells of an R x C board (a translation
+    onto a smaller window): White stones and zone cells off the window are dropped (White
+    cannot play there), and a Black stone, play or won cell off it raises OffBoard."""
+    memo = {} if memo is None else memo
+    src = os.path.abspath(src)
+    if src in memo:
+        return memo[src]
+    c = _load_cert(src)
+
+    def img(x):
+        if dims is not None and x not in perm:
+            raise OffBoard(x)
+        return perm[x]
+    on = (lambda x: True) if dims is None else (lambda x: x in perm)
+    cols = c["cols"] if dims is None else dims[1]
+    B = sorted(img(x) for x in c["black"])
+    W = sorted(perm[x] for x in c["white"] if on(x))
+    name = lambda i: f"{'abcdefghijklmnopqrstuvwxyz'[i % cols]}{i // cols + 1}"
+    key = "B" + "_".join(sorted(map(name, B))) + "-W" + "_".join(sorted(map(name, W)))
+    dest = os.path.join(out_dir, key + ".json")
+    memo[src] = dest
+    if os.path.exists(dest):
+        return dest
+    live = set(range(len(c["nodes"])))
+    if dims is not None:                 # only nodes still reachable once off-window replies go
+        live, stack = set(), [c["root"]]
+        while stack:
+            i = stack.pop()
+            if i in live:
+                continue
+            live.add(i)
+            n = c["nodes"][i]
+            if "play" in n:
+                stack.append(n["next"])
+            if "zone" in n:
+                stack += [ch for w, ch in n["replies"] if on(w)]
+                if n.get("pass") is not None:
+                    stack.append(n["pass"])
+    nodes = []
+    for i, n in enumerate(c["nodes"]):
+        m = dict(n)
+        if i not in live:
+            nodes.append({"won": []})    # unreachable, never checked
+            continue
+        if "cite" in n:
+            sub = _sym_copy(perm, os.path.normpath(os.path.join(os.path.dirname(src), n["cite"])),
+                            out_dir, memo, dims)
+            m = _cite(sub, dest)
+        if "play" in n:
+            m["play"] = img(n["play"])
+        if "won" in n:
+            m["won"] = sorted(img(x) for x in n["won"])
+        if "zone" in n:
+            m["zone"] = sorted(perm[x] for x in n["zone"] if on(x))
+            m["replies"] = [[perm[w], ch] for w, ch in n["replies"] if on(w)]
+        nodes.append(m)
+    cert = dict(c, black=B, white=W, nodes=nodes)
+    if dims is not None:
+        cert["rows"], cert["cols"] = dims
+    os.makedirs(out_dir, exist_ok=True)
+    tmp = dest + f".{os.getpid()}.tmp.json"
+    with open(tmp, "w") as fh:
+        json.dump(cert, fh, separators=(",", ":"))
+    os.replace(tmp, dest)
+    return dest
+
+
+def _root_job(args):
+    exe, R, C, shape, B1, W0, w, level, depth, per, tt_bits, out = args
+    if os.path.exists(out):
+        return w, 0, "cached"
+    tmp = out + ".tmp.json"
+    p = subprocess.run([exe, "lam", str(R), str(C), "--shape", shape,
+                        "--black", ",".join(map(str, B1)),
+                        "--white", ",".join(map(str, W0 + [w])), "--level", str(level), "--depth", str(depth),
+                        "--timeout", str(per), "--tt-bits", str(tt_bits), "--reuse", "1",
+                        "--killer", "1", "--out", tmp],
+                       capture_output=True, text=True)
+    if p.returncode == 0:
+        os.replace(tmp, out)
+    return w, p.returncode, p.stdout.strip()
+
+
+def cmd_root(a):
+    import gzip
+    from multiprocessing.pool import ThreadPool
+    from game import Board, shape_cells
+    bd = Board(a.R, a.C, shape_cells(a.shape))
+    first = parse_cell(a.first, bd.C)
+    B0 = sorted(bd.cells(_parse_cells(a.black, bd.C)))
+    W0 = sorted(bd.cells(_parse_cells(a.white, bd.C)))
+    B1 = sorted(B0 + [first])
+    pc = _load_cert(a.pass_cert)
+    if (pc["rows"], pc["cols"]) != (a.R, a.C) or sorted(pc["black"]) != B1 or sorted(pc["white"]) != W0:
+        print(f"PASS certificate must be on this board, from black={B1}, white={W0}")
+        return 2
+    Z = sorted(_cert_supp(pc) - set(B1) - set(W0))
+    # symmetries fixing the position after `first` exactly (sufficient for the checker's R3)
+    stab = [p for p in bd.perms if sorted(p[x] for x in B1) == B1 and sorted(p[x] for x in W0) == W0]
+    # orbit representatives, nearest to `first` first (the hard replies)
+    r0, c0 = divmod(first, bd.C)
+    reps = []
+    for w in sorted(Z, key=lambda x: (abs(x // bd.C - r0) + abs(x % bd.C - c0), x)):
+        if not any(p[w] in reps for p in stab):
+            reps.append(w)
+    log(f"zone {len(Z)} cells, {len(stab)} symmetries fix {bd.name(first)}, {len(reps)} orbit reps")
+    os.makedirs(a.dir, exist_ok=True)
+    exe = core_binary()
+    shape = ";".join(f"{x},{y}" for x, y in bd.shape)
+    jobs = [(exe, a.R, a.C, shape, B1, W0, w, a.level, a.depth, a.per, a.tt_bits,
+             os.path.join(a.dir, f"reply-{bd.name(w)}.json")) for w in reps]
+    failed = []
+    t0 = time.time()
+    with ThreadPool(a.jobs) as pool:
+        for w, rc, out in pool.imap_unordered(_root_job, jobs):
+            log(f"  reply {bd.name(w)}: {'ok' if rc == 0 else 'FAILED'} {out}  [{time.time() - t0:.0f}s]")
+            if rc != 0:
+                failed.append(w)
+    if failed:
+        print(f"ROOT INCOMPLETE first={bd.name(first)} reps={len(reps)} "
+              f"unproved={' '.join(bd.name(w) for w in failed)} {time.time() - t0:.0f}s")
+        return 1
+    # assemble by citation: the pass proof and each reply proof stay separate files
+    nodes = [_cite(a.pass_cert, a.out)]
+    pass_root = 0
+    replies = []
+    for (_, _, _, _, _, _, w, _, _, _, _, path) in jobs:
+        rc = _load_cert(path)
+        assert sorted(rc["black"]) == B1 and sorted(rc["white"]) == sorted(W0 + [w])
+        nodes.append(_cite(path, a.out))
+        replies.append([w, len(nodes) - 1])
+    nodes.append({"zone": Z, "replies": replies, "pass": pass_root})
+    nodes.append({"play": first, "next": len(nodes) - 1})
+    cert = {"format": "snaky-cert-v1", "claim": "black", "rows": a.R, "cols": a.C,
+            "shape": [list(p) for p in bd.shape], "black": B0, "white": W0,
+            "root": len(nodes) - 1, "nodes": nodes}
+    opener = gzip.open if a.out.endswith(".gz") else open
+    with opener(a.out, "wt") as fh:
+        json.dump(cert, fh, separators=(",", ":"))
+    print(f"ROOT ASSEMBLED first={bd.name(first)} zone={len(Z)} reps={len(reps)} "
+          f"nodes={len(nodes)} -> {a.out}  (now run: ./snaky check {a.out})")
+    return 0
+
+
+class Solver:
+    """Recursive split solver (see `snaky solve`).  Threads orchestrate; a semaphore bounds the
+    number of concurrent Rust processes, which do all the search."""
+
+    def __init__(self, bd, a):
+        import threading
+        self.bd, self.a = bd, a
+        self.exe = core_binary()
+        self.shape = ";".join(f"{x},{y}" for x, y in bd.shape)
+        self.sem = threading.Semaphore(a.jobs)
+        self.lock = threading.Lock()
+        self.cache = {}
+        os.makedirs(a.cache, exist_ok=True)
+        for root, _, files in os.walk(a.cache):
+            for f in files:
+                if f.endswith(".json") and not f.endswith(".tmp.json"):
+                    try:
+                        c = _load_cert(os.path.join(root, f))
+                    except Exception:
+                        continue
+                    if c.get("claim") == "black" and (c["rows"], c["cols"]) == (bd.R, bd.C):
+                        self.cache[self.key(c["black"], c["white"])] = os.path.join(root, f)
+        for extra in a.seed_dirs or []:
+            for root, _, files in os.walk(extra):
+                for f in files:
+                    if f.endswith(".json") and not f.endswith(".tmp.json"):
+                        try:
+                            c = _load_cert(os.path.join(root, f))
+                        except Exception:
+                            continue
+                        if c.get("claim") == "black" and (c["rows"], c["cols"]) == (bd.R, bd.C):
+                            self.cache.setdefault(self.key(c["black"], c["white"]),
+                                                  os.path.join(root, f))
+        self.fails = {}
+        fp = os.path.join(a.cache, "fails.jsonl")
+        if os.path.exists(fp):
+            for line in open(fp):
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if not _dominates(self.fails.get(r["key"]), r):
+                    self.fails[r["key"]] = r
+        self.cancelled = 0
+        self.tainted = False
+        log(f"solve: {len(self.cache)} cached positions, {len(self.fails)} recorded failures")
+
+    def key(self, B, W):
+        n = self.bd.name
+        return "B" + "_".join(sorted(map(n, B))) + "-W" + "_".join(sorted(map(n, W)))
+
+    def lookup(self, B, W):
+        """A certificate path for (B, W), Black to move: the cache, the disk (a concurrent run),
+        or the image of a proved symmetric position (materialized by `_sym_copy`)."""
+        key = self.key(B, W)
+        out = os.path.join(self.a.cache, key + ".json")
+        with self.lock:
+            if key in self.cache:
+                return self.cache[key]
+            if os.path.exists(out):
+                self.cache[key] = out
+                return out
+        for perm in self.bd.perms[1:]:
+            k2 = self.key([perm[x] for x in B], [perm[x] for x in W])
+            src = self.cache.get(k2)
+            if src is None and os.path.exists(os.path.join(self.a.cache, k2 + ".json")):
+                src = os.path.join(self.a.cache, k2 + ".json")
+            if src:
+                inv = [0] * len(perm)
+                for i, j in enumerate(perm):
+                    inv[j] = i
+                path = _sym_copy(inv, src, self.a.cache)
+                with self.lock:
+                    self.cache[key] = path
+                return path
+        return None
+
+    def run_lam(self, B, W, level, depth, timeout, out, extra=(), stop=()):
+        """One Rust λ attempt.  `stop` is a tuple of threading.Events; if any is set (a sibling
+        reply already failed, so the split is dead) the attempt is abandoned and killed."""
+        tmp = out + ".tmp.json"
+        cmd = [self.exe, "lam", str(self.bd.R), str(self.bd.C), "--shape", self.shape,
+               "--black", ",".join(map(str, B)), "--white", ",".join(map(str, W)),
+               "--level", str(level), "--depth", str(depth),
+               "--timeout", str(timeout), "--tt-bits", str(self.a.tt_bits),
+               "--reuse", "1", "--killer", "1", *extra, "--out", tmp]
+        while not self.sem.acquire(timeout=1):
+            if any(e.is_set() for e in stop):
+                return False, "cancelled"
+        try:
+            if any(e.is_set() for e in stop):
+                return False, "cancelled"
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            while True:
+                try:
+                    p.wait(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    if any(e.is_set() for e in stop):
+                        p.kill()
+                        p.wait()
+                        if os.path.exists(tmp):
+                            os.remove(tmp)
+                        return False, "cancelled"
+            stdout = p.stdout.read()
+        finally:
+            self.sem.release()
+        if p.returncode == 0:
+            os.replace(tmp, out)
+            return True, stdout.strip()
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        if p.returncode != 1 or "NO PROOF" not in stdout:
+            # killed by a signal, crashed, or bad usage: not evidence that the position fails.
+            # From here on this process records no failures (a parent split would otherwise
+            # record a failure caused by this error).
+            self.tainted = True
+            log(f"run_lam: core exited {p.returncode} without a verdict; failure recording off")
+            return False, "error"
+        return False, stdout.strip()
+
+    def _failed(self, key, k):
+        """Recorded failure at least as strong as an attempt with split budget k now."""
+        f = self.fails.get(key)
+        return f is not None and f["k"] >= k and f["leaf"] >= self.a.leaf \
+            and f["level"] == self.a.leaf_level and f["depth"] >= self.a.leaf_depth \
+            and f.get("tt", 0) >= self.a.tt_bits and f.get("tries", 2) >= self.a.tries \
+            and f.get("oai", False) >= bool(getattr(self.a, "oai", False)) \
+            and f.get("jump", False) >= bool(getattr(self.a, "jump", False))
+
+    def _record_fail(self, key, k, direct_only=False):
+        rec = {"key": key, "k": -1 if direct_only else k, "leaf": self.a.leaf,
+               "level": self.a.leaf_level, "depth": self.a.leaf_depth, "tt": self.a.tt_bits,
+               "tries": self.a.tries, "oai": bool(getattr(self.a, "oai", False)),
+               "jump": bool(getattr(self.a, "jump", False))}
+        if self.tainted:
+            return
+        with self.lock:
+            if _dominates(self.fails.get(key), rec):
+                return
+            self.fails[key] = rec
+            with open(os.path.join(self.a.cache, "fails.jsonl"), "a") as fh:
+                fh.write(json.dumps(rec) + "\n")
+
+    def solve(self, B, W, k, indent="", stop=()):
+        """Black to move at (B, W): return a cert path or None.  Gives up early (returning None,
+        recording nothing) once any event in `stop` is set."""
+        bd, a = self.bd, self.a
+        B, W = sorted(B), sorted(W)
+        key = self.key(B, W)
+        out = os.path.join(a.cache, key + ".json")
+        hit = self.lookup(B, W)          # cache, a concurrent run's file, or a symmetric image
+        if hit:
+            return hit
+        forced = bool(getattr(a, "force_split", None)) and not indent
+        if self._failed(key, k) and not forced:     # a forced split is a different search
+            log(f"{indent}{key}: FAILED (recorded)")
+            return None
+        f = self.fails.get(key)
+        if f and f["leaf"] >= a.leaf and f["level"] == a.leaf_level and f["depth"] >= a.leaf_depth \
+                and f.get("tt", 0) >= a.tt_bits:
+            ok, msg = False, "direct attempt recorded as failed"
+        else:
+            ok, msg = self.run_lam(B, W, a.leaf_level, a.leaf_depth, a.leaf, out, stop=stop)
+        if ok:
+            log(f"{indent}{key}: direct {msg.split(' searched')[0]}")
+            with self.lock:
+                self.cache[key] = out
+            return out
+        if msg in ("cancelled", "error"):
+            return None
+        if k <= 0:
+            self._record_fail(key, k, direct_only=True)
+            log(f"{indent}{key}: FAILED (leaf, no split budget)")
+            return None
+        hint = self.hint(B, W)
+        scouts = self.scout_moves(B, W, a.force_split if not indent else None, stop, extra=hint)
+        if scouts is None:
+            return None
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        scouts.sort()
+        # with --value: rank split moves by the predicted chance that every zone reply is
+        # provable, sum(log p) (cross-validated AUC 0.75 vs 0.42 for smaller-zone)
+        qs = [(B + [d], W + [w]) for _, d, _, Z in scouts for w in Z]
+        p = self._value(qs)
+        if p is not None:
+            import math
+            it, score = iter(p), {}
+            for _, d, _, Z in scouts:
+                score[d] = sum(math.log(max(next(it), 1e-6)) for _ in Z)
+            scouts.sort(key=lambda s: -score[s[1]])
+            log(f"{indent}{key}: value ranks " + " ".join(
+                f"{bd.name(s[1])}:{math.exp(score[s[1]]):.2g}" for s in scouts[:5]))
+        if hint is not None and any(s[1] == hint for s in scouts):
+            scouts.sort(key=lambda s: s[1] != hint)     # stable: the hinted split first
+            log(f"{indent}{key}: oai hint {bd.name(hint)}")
+        for zlen, d, pfile, Z in scouts[:a.tries]:
+            log(f"{indent}{key}: split on Black {bd.name(d)} (zone {zlen})")
+            B1 = sorted(B + [d])
+            stab = [p for p in bd.perms if sorted(p[x] for x in B1) == B1
+                    and sorted(p[x] for x in W) == W]
+            reps = []
+            for w in sorted(Z, key=lambda x: min(abs(x // bd.C - y // bd.C) + abs(x % bd.C - y % bd.C)
+                                                   for y in B1)):
+                if not any(p[w] in reps for p in stab):
+                    reps.append(w)
+            pv = self._value([(B1, W + [w]) for w in reps])
+            if pv is not None:   # likeliest failure first, so a dead split dies early
+                reps = [w for _, w in sorted(zip(pv, reps))]
+            dead = threading.Event()   # one reply failed: the split is lost, stop its siblings
+            def child(w):
+                if dead.is_set():
+                    return None
+                r = self.solve(B1, W + [w], k - 1, indent + "  ", stop + (dead,))
+                if r is None:
+                    dead.set()
+                return r
+            with ThreadPoolExecutor(len(reps)) as ex:
+                res = list(ex.map(child, reps))
+            if any(e.is_set() for e in stop):
+                return None
+            if all(res):
+                path = self._assemble(B, W, d, pfile, Z, list(zip(reps, res)), out)
+                log(f"{indent}{key}: PROVED by split on {bd.name(d)}")
+                with self.lock:
+                    self.cache[key] = path
+                return path
+            log(f"{indent}{key}: split on {bd.name(d)} failed "
+                f"({sum(1 for r in res if r)} of {len(reps)} replies proved before abort)")
+        if not forced:
+            self._record_fail(key, k)
+        return None
+
+    def _orbit_reps(self, B, W, cells):
+        """Keep the first cell of each orbit under the symmetries fixing (B, W): two Black moves
+        that a symmetry of the position swaps are the same split (e.g. g8 and i8 at h8 / h7)."""
+        sB, sW = sorted(B), sorted(W)
+        stab = [p for p in self.bd.perms if sorted(p[x] for x in sB) == sB
+                and sorted(p[x] for x in sW) == sW]
+        reps = []
+        for c in cells:
+            if not any(p[c] in reps for p in stab):
+                reps.append(c)
+        return reps
+
+    def _value(self, qs):
+        """P(provable) for each (B, W) in qs from `src/value.py score` (None without --value)."""
+        if not getattr(self.a, "value", None) or not qs or self.bd.R != self.bd.C:
+            return None
+        inp = "".join(json.dumps({"B": sorted(B), "W": sorted(W)}) + "\n" for B, W in qs)
+        p = subprocess.run([os.path.join(HERE, "src", "value.py"), "score", "--model", self.a.value,
+                            "--n", str(self.bd.C)],
+                           input=inp, capture_output=True, text=True)
+        if p.returncode != 0:
+            log(f"value: scoring failed, falling back ({p.stderr.strip()[-200:]})")
+            return None
+        return [float(x) for x in p.stdout.split()]
+
+    def hint(self, B, W):
+        """--oai: the move OpenAI's 21-move strategy plays here (src/oai.py), or None."""
+        if not getattr(self.a, "oai", False) or self.bd.R != self.bd.C or self.bd.C % 2 == 0:
+            return None
+        import oai
+        return oai.hint(B, W, self.bd.C)
+
+    def scout_moves(self, B, W, force=None, stop=(), extra=None):
+        """Candidate split moves at (B, W), Black to move: for the best `--scouts` near cells (one
+        per symmetry orbit), a cheap level-2 pass proof from (B + d, W).  Returns a list of
+        (zone size, d, pass-proof file, zone) sorted by zone size, or None if cancelled."""
+        bd, a = self.bd, self.a
+        from concurrent.futures import ThreadPoolExecutor
+        ev = self._eval(B, W)
+        occupied = set(B) | set(W)
+        near = [c for c in range(bd.N) if c not in occupied and any(
+            max(abs(c // bd.C - x // bd.C), abs(c % bd.C - x % bd.C)) <= 2 for x in B)]
+        if getattr(a, "jump", False):    # distance-3 cells sharing a live placement (h11-style)
+            near += [c for c in jump_cells(bd, B, W) if c not in near]
+        near.sort(key=lambda c: -ev.get(c, 0))
+        near = self._orbit_reps(B, W, near)
+        if extra is not None:            # a hinted move is always scouted
+            near = [extra] + [c for c in near if c != extra]
+        if force:
+            near = [parse_cell(force, bd.C)]
+        sdir = os.path.join(a.cache, "scout")
+        os.makedirs(sdir, exist_ok=True)
+
+        def scout(d):
+            o = os.path.join(sdir, self.key(B + [d], W) + "-L2.json")
+            if not os.path.exists(o):
+                ok, _ = self.run_lam(sorted(B + [d]), W, 2, 5, a.scout, o, ("--pass-min", "4"),
+                                     stop=stop)
+                if not ok:
+                    return None
+            z = sorted(_cert_supp(_load_cert(o)) - set(B) - {d} - set(W))
+            return (len(z), d, o, z)
+        with ThreadPoolExecutor(len(near[:a.scouts]) or 1) as ex:
+            scouts = [r for r in ex.map(scout, near[:a.scouts]) if r]
+        if any(e.is_set() for e in stop):
+            return None
+        return sorted(scouts)
+
+    def _eval(self, B, W):
+        from heur import Game
+        g = Game(self.bd)
+        for c in B:
+            g.play(c, 1)
+        for c in W:
+            g.play(c, 2)
+        return g.eval_cells(8.0)
+
+    def _assemble(self, B, W, d, pfile, Z, replies, out):
+        nodes = [_cite(pfile, out)]
+        rs = []
+        for w, p in replies:
+            nodes.append(_cite(p, out))
+            rs.append([w, len(nodes) - 1])
+        nodes.append({"zone": Z, "replies": rs, "pass": 0})
+        nodes.append({"play": d, "next": len(nodes) - 1})
+        cert = {"format": "snaky-cert-v1", "claim": "black", "rows": self.bd.R, "cols": self.bd.C,
+                "shape": [list(p) for p in self.bd.shape], "black": B, "white": W,
+                "root": len(nodes) - 1, "nodes": nodes}
+        with open(out + ".tmp.json", "w") as fh:
+            json.dump(cert, fh, separators=(",", ":"))
+        os.replace(out + ".tmp.json", out)
+        return out
+
+
+class BestFirst:
+    """Best-first split search (proof-number style) over an AND/OR tree of positions.
+
+    OR node  = position (B, W), Black to move.  Proved by a direct λ proof or by one split.
+    AND node = a split (OR node, Black d, zone Z): proved when every zone reply is proved.
+    Cost estimates are additive "proof difficulty": an unexpanded OR node costs -log p(Q) from
+    the value net (1 without one); an OR node costs the min over its splits; an AND node costs
+    the sum over its unproved replies.  Each step expands the frontier OR node reached by going
+    to the cheapest split at OR nodes and to the costliest reply at AND nodes (the bottleneck,
+    so a hopeless split is found out early).  Positions are shared between parents (a DAG).
+    Expansion = direct attempt (unless a failure record says it fails at this budget), then
+    scouting candidate splits.  Up to --jobs expansions run at once.  Soundness does not depend
+    on any estimate: a proved node's certificate is assembled from checked pieces."""
+
+    INF = float("inf")
+
+    def __init__(self, sv):
+        import threading
+        self.sv, self.bd, self.a = sv, sv.bd, sv.a
+        self.nodes = {}                 # key -> OR node dict
+        self.lock = threading.Lock()
+        self.expanded = 0
+
+    def node(self, B, W, est=1.0):
+        key = self.sv.key(B, W)
+        n = self.nodes.get(key)
+        if n is None:
+            n = {"key": key, "B": sorted(B), "W": sorted(W), "est": est, "cost": est,
+                 "state": "leaf", "splits": [], "parents": [], "path": None}
+            path = self.sv.lookup(B, W)
+            if path:
+                n.update(state="proved", cost=0.0, path=path)
+            self.nodes[key] = n
+        return n
+
+    # -- cost bookkeeping ---------------------------------------------------------------
+    def or_cost(self, n):
+        if n["state"] == "proved":
+            return 0.0
+        if n["state"] in ("leaf", "busy"):
+            return n["est"]
+        if n["state"] == "failed":
+            return self.INF
+        return min((sp["cost"] for sp in n["splits"]), default=self.INF)
+
+    def and_cost(self, sp):
+        tot = 0.0
+        for c in sp["children"]:
+            if c["cost"] == self.INF:
+                return self.INF
+            tot += c["cost"]
+        return tot
+
+    def update(self, n):
+        """Recompute n's cost and propagate to ancestors whose cost changes."""
+        stack = [n]
+        while stack:
+            x = stack.pop()
+            if x["state"] == "split" and x["splits"] and all(sp["cost"] == self.INF for sp in x["splits"]):
+                x["state"] = "failed"
+            new = self.or_cost(x)
+            if x["state"] == "split":
+                for sp in x["splits"]:
+                    if sp["cost"] == 0.0 and x["path"] is None:
+                        x["path"] = self.assemble(x, sp)
+                        x["state"], new = "proved", 0.0
+                        break
+            if new == x["cost"] and x is not n:
+                continue
+            x["cost"] = new
+            for sp in x["parents"]:
+                old = sp["cost"]
+                sp["cost"] = self.and_cost(sp)
+                if sp["cost"] != old:
+                    stack.append(sp["owner"])
+
+    def assemble(self, n, sp):
+        out = os.path.join(self.a.cache, n["key"] + ".json")
+        path = self.sv._assemble(n["B"], n["W"], sp["d"], sp["pfile"], sp["Z"],
+                                 [(w, c["path"]) for w, c in zip(sp["reps"], sp["children"])], out)
+        with self.sv.lock:
+            self.sv.cache[n["key"]] = path
+        log(f"PROVED {n['key']} by split on {self.bd.name(sp['d'])} "
+            f"({len(sp['children'])} replies)")
+        return path
+
+    def resync(self):
+        """Mark proved every idle unproved node that has meanwhile gained a certificate (a
+        concurrent run sharing the cache, or a symmetric image); return how many."""
+        hits = 0
+        for n in list(self.nodes.values()):
+            if n["state"] in ("leaf", "split", "failed"):
+                path = self.sv.lookup(n["B"], n["W"])
+                if path:
+                    n.update(state="proved", path=path)
+                    self.update(n)
+                    hits += 1
+        return hits
+
+    # -- selection ----------------------------------------------------------------------
+    def open_(self, n, seen):
+        """A frontier leaf reachable from n that is not busy (memoized per selection)."""
+        k = n["key"]
+        if k in seen:
+            return seen[k]
+        seen[k] = False                 # cycle guard (positions only grow, so none expected)
+        if n["state"] == "leaf":
+            r = True
+        elif n["state"] == "split":
+            r = any(sp["cost"] < self.INF and any(self.open_(c, seen) for c in sp["children"])
+                    for sp in n["splits"])
+        else:
+            r = False
+        seen[k] = r
+        return r
+
+    def select(self, root):
+        seen = {}
+        if not self.open_(root, seen):
+            return None
+        n = root
+        while n["state"] == "split":
+            live = [sp for sp in n["splits"] if sp["cost"] < self.INF
+                    and any(self.open_(c, seen) for c in sp["children"])]
+            sp = min(live, key=lambda s: s["cost"])
+            kids = [c for c in sp["children"] if c["state"] != "proved" and self.open_(c, seen)]
+            n = max(kids, key=lambda c: c["cost"])
+        return n if n["state"] == "leaf" else None
+
+    # -- expansion (runs in a worker thread) --------------------------------------------
+    def expand(self, n):
+        import math
+        sv, a, bd = self.sv, self.a, self.bd
+        B, W, key = n["B"], n["W"], n["key"]
+        out = os.path.join(a.cache, key + ".json")
+        f = sv.fails.get(key)
+        if f and f["leaf"] >= a.leaf and f["level"] == a.leaf_level and f["depth"] >= a.leaf_depth \
+                and f.get("tt", 0) >= a.tt_bits:
+            ok, msg = False, "recorded"
+        else:
+            ok, msg = sv.run_lam(B, W, a.leaf_level, a.leaf_depth, a.leaf, out)
+        if ok:
+            return ("proved", out, msg)
+        if msg == "error":
+            return ("error", None, msg)
+        if msg != "recorded":
+            sv._record_fail(key, 0, direct_only=True)
+        hint = sv.hint(B, W)
+        scouts = sv.scout_moves(B, W, extra=hint)
+        splits = []
+        for zlen, d, pfile, Z in scouts or []:
+            B1 = sorted(B + [d])
+            stab = [p for p in bd.perms if sorted(p[x] for x in B1) == B1
+                    and sorted(p[x] for x in W) == W]
+            reps = []
+            for w in sorted(Z):
+                if not any(p[w] in reps for p in stab):
+                    reps.append(w)
+            splits.append((d, pfile, Z, B1, reps))
+        qs = [(B1, W + [w]) for d, pfile, Z, B1, reps in splits for w in reps]
+        p = sv._value(qs) or [None] * len(qs)
+        it = iter(p)
+        ests = [[(-math.log(max(x, 1e-6)) if x is not None else 1.0)
+                 * (a.oai_discount if d == hint else 1.0) for x in
+                 [next(it) for _ in reps]] for d, pfile, Z, B1, reps in splits]
+        return ("split", splits, ests)
+
+    def apply(self, n, res):
+        kind = res[0]
+        if kind == "proved":
+            n["state"], n["path"] = "proved", res[1]
+            with self.sv.lock:
+                self.sv.cache[n["key"]] = res[1]
+        elif kind == "error":
+            n["state"] = "failed"
+        else:
+            _, splits, ests = res
+            n["state"] = "split"
+            for (d, pfile, Z, B1, reps), est in zip(splits, ests):
+                sp = {"owner": n, "d": d, "pfile": pfile, "Z": Z, "reps": reps, "children": []}
+                for w, e in zip(reps, est):
+                    c = self.node(B1, n["W"] + [w], e)
+                    c["parents"].append(sp)
+                    sp["children"].append(c)
+                sp["cost"] = self.and_cost(sp)
+                n["splits"].append(sp)
+            if not n["splits"]:
+                n["state"] = "failed"
+        self.update(n)
+
+    def run(self, B, W):
+        import time as _t
+        from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait
+        a = self.a
+        root = self.node(B, W)
+        t0, last = _t.time(), 0
+        synced = t0
+        futs = {}
+        with ThreadPoolExecutor(a.jobs) as ex:
+            while root["state"] not in ("proved", "failed"):
+                while len(futs) < a.jobs and (a.max_expansions <= 0 or self.expanded < a.max_expansions):
+                    n = self.select(root)
+                    if n is None:
+                        break
+                    n["state"] = "busy"
+                    self.expanded += 1
+                    futs[ex.submit(self.expand, n)] = n
+                if not futs:
+                    break
+                done, _ = wait(list(futs), return_when=FIRST_COMPLETED)
+                for fu in done:
+                    n = futs.pop(fu)
+                    self.apply(n, fu.result())
+                if a.resync and _t.time() - synced > a.resync:
+                    synced = _t.time()
+                    hits = self.resync()
+                    if hits:
+                        log(f"bfs: {hits} positions proved elsewhere picked up from the cache")
+                if _t.time() - last > a.report:
+                    last = _t.time()
+                    live = sum(1 for x in self.nodes.values() if x["state"] in ("leaf", "busy", "split"))
+                    proved = sum(1 for x in self.nodes.values() if x["state"] == "proved")
+                    best = min(root["splits"], key=lambda s: s["cost"]) if root["splits"] else None
+                    log(f"bfs {_t.time() - t0:.0f}s: expanded {self.expanded}, nodes "
+                        f"{len(self.nodes)} (proved {proved}, open {live}), root cost "
+                        f"{root['cost']:.1f}" + (f", best split {self.bd.name(best['d'])} "
+                        f"{sum(1 for c in best['children'] if c['state'] == 'proved')}/"
+                        f"{len(best['children'])} replies proved" if best else ""))
+                if a.time and _t.time() - t0 > a.time:
+                    log("bfs: time limit")
+                    break
+            for fu in list(futs):      # let in-flight work finish so its results are cached
+                n = futs.pop(fu)
+                self.apply(n, fu.result())
+        return root
+
+
+def cmd_bfs(a):
+    from game import Board, shape_cells
+    bd = Board(a.R, a.C, shape_cells(a.shape))
+    B = bd.cells(_parse_cells(a.black, bd.C))
+    W = bd.cells(_parse_cells(a.white, bd.C))
+    a.split_depth, a.force_split = 0, None
+    t0 = time.time()
+    sv = Solver(bd, a)
+    root = BestFirst(sv).run(B, W)
+    if root["state"] != "proved":
+        print(f"UNSOLVED {root['key']} ({root['state']}) {time.time() - t0:.0f}s")
+        return 1
+    if a.out:
+        _citing_copy(root["path"], a.out)
+    print(f"SOLVED {root['key']} -> {a.out or root['path']} {time.time() - t0:.0f}s")
+    return 0
+
+
+def cmd_solve(a):
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+    from game import Board, shape_cells
+    bd = Board(a.R, a.C, shape_cells(a.shape))
+    B = bd.cells(_parse_cells(a.black, bd.C))
+    W = bd.cells(_parse_cells(a.white, bd.C))
+    t0 = time.time()
+    sv = Solver(bd, a)
+    if a.each_white:
+        # several targets (B, W + [w]) under one process budget; each result is copied to
+        # EACH_OUT/reply-<w>.json (the layout `root` reads)
+        ws = [parse_cell(x, bd.C) for x in a.each_white.split(",")]
+        with ThreadPoolExecutor(len(ws)) as ex:
+            res = list(ex.map(lambda w: sv.solve(B, W + [w], a.split_depth), ws))
+        for w, path in zip(ws, res):
+            if path and a.each_out:
+                _citing_copy(path, os.path.join(a.each_out, f"reply-{bd.name(w)}.json"))
+        bad = [bd.name(w) for w, p in zip(ws, res) if not p]
+        print(f"{'SOLVED ALL' if not bad else 'UNSOLVED ' + ' '.join(bad)} "
+              f"{len(ws) - len(bad)}/{len(ws)} {time.time() - t0:.0f}s")
+        return 1 if bad else 0
+    path = sv.solve(B, W, a.split_depth)
+    if path is None:
+        print(f"UNSOLVED {sv.key(B, W)} {time.time() - t0:.0f}s")
+        return 1
+    if a.out:
+        _citing_copy(path, a.out)
+    print(f"SOLVED {sv.key(B, W)} -> {a.out or path} {time.time() - t0:.0f}s "
+          f"(now run: ./snaky check {a.out or path})")
+    return 0
+
+
+def cmd_label(a):
+    """Outcome labels for a learned split ranker: for every logged split point P = (B, W), every
+    scouted Black candidate d at P and every White reply w in d's scout zone, try to prove
+    Q = (B + d, W + w) within a short budget.  One JSON line per Q in LABELS; proofs found are
+    certificates written into the solve cache, so labelling also pre-solves."""
+    import random
+    import re
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from game import Board, shape_cells
+    bd = Board(a.R, a.C, shape_cells(a.shape))
+    a.leaf, a.leaf_level, a.leaf_depth, a.seed_dirs, a.tries = a.timeout, 3, 8, None, 0
+    sv = Solver(bd, a)
+    idx = {bd.name(c): c for c in range(bd.N)}
+
+    def parse(key):
+        b, w = key[1:].split("-W")
+        return [idx[x] for x in b.split("_") if x], [idx[x] for x in w.split("_") if x]
+    points = set()
+    for f in a.logs:
+        for line in open(f):
+            m = re.match(r"\s*(B\S+): split on Black ", line)
+            if m:
+                points.add(m.group(1))
+    sdir = os.path.join(a.cache, "scout")
+    jobs = {}
+    for f in sorted(os.listdir(sdir)):
+        if not f.endswith("-L2.json"):
+            continue
+        B1, W = parse(f[:-len("-L2.json")])
+        for d in B1:
+            P = sv.key([x for x in B1 if x != d], W)
+            if P not in points:
+                continue
+            Z = sorted(_cert_supp(_load_cert(os.path.join(sdir, f))) - set(B1) - set(W))
+            for w in Z:
+                q = sv.key(B1, W + [w])
+                jobs.setdefault(q, {"key": q, "point": P, "d": bd.name(d), "w": bd.name(w),
+                                    "B": sorted(B1), "W": sorted(W + [w])})
+    done = set()
+    if os.path.exists(a.labels):
+        for line in open(a.labels):
+            done.add(json.loads(line)["key"])
+    todo = [j for k, j in sorted(jobs.items()) if k not in done]
+    random.Random(a.seed).shuffle(todo)
+    if a.limit:
+        todo = todo[:a.limit]
+    log(f"label: {len(points)} split points, {len(jobs)} positions, {len(done)} labelled, "
+        f"{len(todo)} to go")
+    lock = threading.Lock()
+
+    def one(j):
+        cached = j["key"] in sv.cache
+        if cached:
+            ok, secs, nodes = True, 0.0, 0
+        else:
+            out = os.path.join(a.cache, j["key"] + ".json")
+            t0 = time.time()
+            ok, msg = sv.run_lam(j["B"], j["W"], 3, 8, a.timeout, out)
+            secs = time.time() - t0
+            if msg == "error":
+                return False
+            m = re.search(r" nodes=(\d+)", msg)
+            nodes = int(m.group(1)) if m else 0
+        rec = dict(j, proved=ok, secs=round(secs, 2), nodes=nodes, timeout=a.timeout,
+                   cached=cached)
+        with lock:
+            with open(a.labels, "a") as fh:
+                fh.write(json.dumps(rec) + "\n")
+        return ok
+    with ThreadPoolExecutor(a.jobs) as ex:
+        res = list(ex.map(one, todo))
+    print(f"LABELLED {len(res)} proved={sum(res)} failed={len(res) - sum(res)}")
+    return 0
+
+
+def cmd_merge(a):
+    certs = [_load_cert(f) for f in a.certs]
+    c0 = certs[0]
+    C = c0["cols"]
+    B0 = sorted(_parse_cells_list(a.black, C))
+    W0 = sorted(_parse_cells_list(a.white, C))
+    nodes, moves = [], []
+    for f, c in zip(a.certs, certs):
+        if c.get("claim") != "white" or (c["rows"], c["cols"], c["shape"]) != (c0["rows"], C, c0["shape"]):
+            print(f"{f}: not a White certificate on the same board and shape")
+            return 2
+        b = sorted(set(c["black"]) - set(B0))
+        w = sorted(set(c["white"]) - set(W0))
+        if not set(B0) <= set(c["black"]) or not set(W0) <= set(c["white"]) or len(b) != 1 or len(w) > 1:
+            print(f"{f}: start position is not the base plus one Black move and at most one White reply")
+            return 2
+        off = len(nodes)
+        for n in c["nodes"]:
+            if "moves" in n:
+                n = {"moves": [[x, y, ch + off] for x, y, ch in n["moves"]]}
+            nodes.append(n)
+        moves.append([b[0], w[0] if w else None, c["root"] + off])
+    if len({m[0] for m in moves}) != len(moves):
+        print("two certificates start with the same Black move")
+        return 2
+    nodes.append({"moves": sorted(moves)})
+    out = {"format": "snaky-cert-v1", "claim": "white", "rows": c0["rows"], "cols": C,
+           "shape": c0["shape"], "black": B0, "white": W0, "root": len(nodes) - 1, "nodes": nodes}
+    with open(a.out, "w") as fh:
+        json.dump(out, fh, separators=(",", ":"))
+    print(f"merged {len(moves)} Black moves, {len(nodes)} nodes -> {a.out}")
+    return 0
+
+
+def _parse_cells_list(spec, C):
+    return [parse_cell(x, C) for x in spec.split(",")] if spec else []
+
+
+def cmd_reps(a):
+    from game import Board, shape_cells
+    bd = Board(a.R, a.C, shape_cells("snaky"))
+    reps = sorted({min(p[c] for p in bd.perms) for c in range(bd.N)})
+    print(" ".join(bd.name(c) for c in reps))
+    return 0
+
+
+def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "check":
+        return subprocess.call([sys.executable, os.path.join(HERE, "checker", "check.py")]
+                               + sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "test":
+        return subprocess.call(["uv", "run", "--quiet", "--with", "pytest", "--with",
+                                "pytest-timeout", "pytest", os.path.join(HERE, "tests")]
+                               + sys.argv[2:], cwd=HERE)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    mg = sub.add_parser("merge")
+    mg.add_argument("certs", nargs="+")
+    mg.add_argument("--out", required=True)
+    mg.add_argument("--black", default="")
+    mg.add_argument("--white", default="")
+    w = sub.add_parser("white")
+    w.add_argument("R", type=int)
+    w.add_argument("C", type=int)
+    w.add_argument("--shape", default="snaky")
+    w.add_argument("--depth", type=int, default=6)
+    w.add_argument("--beam", type=int, default=6)
+    w.add_argument("--first")
+    w.add_argument("--black", help="start position (Black to move), id engine: Black stones c,..")
+    w.add_argument("--white", help="start position: White stones c,..")
+    w.add_argument("--engine", choices=["id", "pns"], default="id",
+                   help="id = iterative deepening with beam (default), pns = proof-number search + kappa")
+    w.add_argument("--min-depth", type=int, default=0,
+                   help="start iterative deepening here (sound to set to tau(n))")
+    w.add_argument("--budget", type=int, default=0, help="CaDiCaL conflict cap per SAT call (0 = none)")
+    w.add_argument("--wide", type=int, default=0, help="beam for White nodes near the root")
+    w.add_argument("--oracle", help="learned White move order (model JSON of weights over src/wfeat.py features)")
+    w.add_argument("--checkpoint", help="--engine pns, --black/--white mode: save the search here and resume from it (re-entrant runs)")
+    w.add_argument("--checkpoint-every", type=float, default=3600.0, help="most seconds of work a crash can lose")
+    w.add_argument("--checkpoint-overhead", type=float, default=0.03, help="target fraction of run time spent saving")
+    w.add_argument("--policy", type=int, default=0, help="policy proof: White plays one reply per node (the order's first), closing a line when a top-beam reply's child proves within POLICY more Black moves (--black/--white mode; depth flags ignored)")
+    w.add_argument("--mix", type=int, default=0, help="mixed beam: MIX of the beam slots go to the best replies by live threat score, the rest to the core order")
+    w.add_argument("--audit-dump", help="append each audit rescue (position, reply, rank, full order) as a JSON line")
+    w.add_argument("--audit", type=int, default=0, help="beam audit: at White nodes with d <= AUDIT whose beam all failed, try every other reply and record the winner's rank (stats['audit'])")
+    w.add_argument("--value", help="value-net model: order White's candidates by P(Black wins) after "
+                   "the reply, lowest first (id engine, square boards)")
+    w.add_argument("--value-pool", type=int, default=16, help="candidates scored per White node")
+    w.add_argument("--cards", help="drop White candidates a fitted Black card proves lost "
+                   "(libraries: ours,openai,sieben; src/cards.py); search order only")
+    w.add_argument("--cards-pool", type=int, default=24, help="candidates screened per White node")
+    w.add_argument("--zone", help="LEVEL,DEPTH,SECS: White's candidates from the support of a "
+                   "Black lambda win after a White pass (id engine)")
+    w.add_argument("--zone-beam", type=int, default=0, help="beam inside a threat zone (default --beam)")
+    w.add_argument("--wide-levels", type=int, default=0, help="how many White levels use --wide")
+    w.add_argument("--sat-reset", type=int, default=0,
+                   help="rebuild the SAT solver every N calls to bound its memory (0 = never)")
+    w.add_argument("--timeout", type=float, default=570)
+    w.add_argument("--out")
+    w.add_argument("--report", help="partial results (JSON), rewritten every minute and after each "
+                   "depth: each position within --report-plies moves of the root, with the status "
+                   "of every move tried there (id engine)")
+    w.add_argument("--report-plies", type=int, default=3)
+    b = sub.add_parser("black")
+    b.add_argument("R", type=int)
+    b.add_argument("C", type=int)
+    b.add_argument("--shape", default="snaky")
+    b.add_argument("--moves", type=int, default=8)
+    b.add_argument("--handicap")
+    b.add_argument("--timeout", type=float, default=570)
+    b.add_argument("--out")
+    r = sub.add_parser("reps")
+    r.add_argument("R", type=int)
+    r.add_argument("C", type=int)
+    i = sub.add_parser("info")
+    i.add_argument("R", type=int)
+    i.add_argument("C", type=int)
+    i.add_argument("--shape", default="snaky")
+    k = sub.add_parser("kappa")
+    k.add_argument("R", type=int)
+    k.add_argument("C", type=int)
+    k.add_argument("--shape", default="snaky")
+    k.add_argument("--black")
+    k.add_argument("--white")
+    k.add_argument("--timeout", type=float, default=570)
+    v = sub.add_parser("vcf")
+    v.add_argument("R", type=int)
+    v.add_argument("C", type=int)
+    v.add_argument("--shape", default="snaky")
+    v.add_argument("--black")
+    v.add_argument("--white")
+    v.add_argument("--depth", type=int, default=12)
+    v.add_argument("--nodes", type=int, default=200000)
+    v.add_argument("--timeout", type=float, default=570)
+    v.add_argument("--out")
+    s = sub.add_parser("selfplay")
+    s.add_argument("R", type=int)
+    s.add_argument("C", type=int)
+    s.add_argument("--shape", default="snaky")
+    s.add_argument("--white", choices=["steal", "hsp", "vcf", "lam"], default="vcf")
+    s.add_argument("--black", choices=["greedy", "lam"], default="greedy")
+    s.add_argument("--lam-level", type=int, default=1)
+    s.add_argument("--lam-depth", type=int, default=2)
+    s.add_argument("--lam-beam", type=int, default=8)
+    s.add_argument("--black-level", type=int, help="Black's lambda level (default --lam-level)")
+    s.add_argument("--black-depth", type=int, help="Black's lambda depth (default --lam-depth)")
+    s.add_argument("--lam-time", type=float, default=60.0, help="seconds per lambda call")
+    s.add_argument("--games", type=int, default=20)
+    s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--temp", type=float, default=0.0, help="Black softmax temperature (0 = argmax)")
+    s.add_argument("--black-base", type=float, default=8.0)
+    s.add_argument("--vcf-depth", type=int, default=8)
+    s.add_argument("--vcf-nodes", type=int, default=20000)
+    s.add_argument("--jobs", type=int, default=4)
+    s.add_argument("--timeout", type=float, default=3600)
+    s.add_argument("--out")
+    s.add_argument("--cert-dir")
+    l = sub.add_parser("lam")
+    l.add_argument("R", type=int)
+    l.add_argument("C", type=int)
+    l.add_argument("--shape", default="snaky")
+    l.add_argument("--black")
+    l.add_argument("--white")
+    l.add_argument("--level", type=int, default=2)
+    l.add_argument("--depth", type=int, default=4)
+    l.add_argument("--beam", type=int, default=8)
+    l.add_argument("--vcf-depth", type=int, default=10)
+    l.add_argument("--timeout", type=float, default=570)
+    l.add_argument("--out")
+    l.add_argument("--engine", choices=["python", "rust"], default="python")
+    l.add_argument("--pass-min", type=int, default=0,
+                   help="rust only: keep the smallest-support pass proof among up to M found")
+    l.add_argument("--reuse", action="store_true",
+                   help="rust only: a sibling reply's proof answers every reply outside its support")
+    l.add_argument("--killer", action="store_true",
+                   help="rust only: try the previous sibling proof's first move first")
+    l.add_argument("--tt-bits", type=int, default=0,
+                   help="rust only: fail table = 2^B-slot replacement table (0 = exact map)")
+    f = sub.add_parser("frontier")
+    f.add_argument("games")
+    f.add_argument("--game", type=int)
+    f.add_argument("--d", type=int, default=4, help="max Black moves before the VCF leaf")
+    f.add_argument("--level", type=int, default=2, help="max lambda level")
+    f.add_argument("--beam", type=int, default=12)
+    f.add_argument("--vcf-depth", type=int, default=10)
+    f.add_argument("--per", type=float, default=120, help="seconds per position")
+    f.add_argument("--slack", type=int, default=1,
+                   help="keep walking back this many unproved positions past the last proof")
+    f.add_argument("--cert-dir")
+    rt = sub.add_parser("root")
+    rt.add_argument("R", type=int)
+    rt.add_argument("C", type=int)
+    rt.add_argument("--shape", default="snaky")
+    rt.add_argument("--first", required=True)
+    rt.add_argument("--black", help="start position (default empty); Black to move")
+    rt.add_argument("--white")
+    rt.add_argument("--pass", dest="pass_cert", required=True)
+    rt.add_argument("--level", type=int, default=3)
+    rt.add_argument("--depth", type=int, default=7)
+    rt.add_argument("--per", type=float, default=1200, help="seconds per reply")
+    rt.add_argument("--jobs", type=int, default=4)
+    rt.add_argument("--dir", required=True)
+    rt.add_argument("--tt-bits", type=int, default=26, help="per-reply fail table 2^B slots")
+    rt.add_argument("--out", required=True)
+    so = sub.add_parser("solve")
+    so.add_argument("R", type=int)
+    so.add_argument("C", type=int)
+    so.add_argument("--shape", default="snaky")
+    so.add_argument("--black")
+    so.add_argument("--white")
+    so.add_argument("--leaf", type=float, default=300, help="seconds for a direct attempt")
+    so.add_argument("--leaf-level", type=int, default=3, help="λ level of a direct attempt")
+    so.add_argument("--leaf-depth", type=int, default=8, help="Black-move depth of a direct attempt")
+    so.add_argument("--scout", type=float, default=30, help="seconds per level-2 scout")
+    so.add_argument("--scouts", type=int, default=12, help="candidate split moves scouted")
+    so.add_argument("--tries", type=int, default=2, help="split moves tried before giving up")
+    so.add_argument("--split-depth", type=int, default=3)
+    so.add_argument("--jobs", type=int, default=6)
+    so.add_argument("--tt-bits", type=int, default=26)
+    so.add_argument("--cache", required=True)
+    so.add_argument("--seed-dirs", nargs="*", help="extra dirs whose certificates count as solved")
+    so.add_argument("--out")
+    so.add_argument("--each-white", help="solve (B, W + [w]) for each listed cell, in parallel")
+    so.add_argument("--each-out", help="with --each-white: copy results to DIR/reply-<w>.json")
+    so.add_argument("--force-split", help="top-level target(s): split only on this Black move")
+    so.add_argument("--jump", action="store_true",
+                    help="also scout distance-3 cells sharing a live placement with a Black stone")
+    so.add_argument("--oai", action="store_true",
+                    help="odd square board, first stone at the center: try the move of OpenAI's 21-move strategy first (src/oai.py)")
+    so.add_argument("--value", help="value-net model (src/value.py): ranks split moves and "
+                    "orders replies likeliest-failure first")
+    bf = sub.add_parser("bfs", help="best-first split search (see class BestFirst)")
+    bf.add_argument("R", type=int)
+    bf.add_argument("C", type=int)
+    bf.add_argument("--shape", default="snaky")
+    bf.add_argument("--black")
+    bf.add_argument("--white")
+    bf.add_argument("--leaf", type=float, default=300, help="seconds for a direct attempt")
+    bf.add_argument("--leaf-level", type=int, default=3)
+    bf.add_argument("--leaf-depth", type=int, default=8)
+    bf.add_argument("--scout", type=float, default=30)
+    bf.add_argument("--scouts", type=int, default=12)
+    bf.add_argument("--jobs", type=int, default=6)
+    bf.add_argument("--tt-bits", type=int, default=26)
+    bf.add_argument("--cache", required=True)
+    bf.add_argument("--seed-dirs", nargs="*")
+    bf.add_argument("--value", help="value-net model for the cost estimates")
+    bf.add_argument("--time", type=float, default=0, help="stop after this many seconds")
+    bf.add_argument("--max-expansions", type=int, default=0)
+    bf.add_argument("--jump", action="store_true",
+                    help="also scout distance-3 cells sharing a live placement with a Black stone")
+    bf.add_argument("--oai", action="store_true",
+                    help="odd square board: scout OpenAI's strategy move and discount its split's cost")
+    bf.add_argument("--oai-discount", type=float, default=0.25)
+    bf.add_argument("--report", type=float, default=300, help="progress line every N seconds")
+    bf.add_argument("--resync", type=float, default=120,
+                    help="every N seconds re-read the cache for open positions (0: never)")
+    bf.add_argument("--tries", type=int, default=99, help=argparse.SUPPRESS)
+    bf.add_argument("--out")
+    lb = sub.add_parser("label")
+    lb.add_argument("R", type=int)
+    lb.add_argument("C", type=int)
+    lb.add_argument("--shape", default="snaky")
+    lb.add_argument("--logs", nargs="+", required=True, help="solve logs naming split points")
+    lb.add_argument("--cache", required=True, help="solve cache (scout/ zones; proofs go here)")
+    lb.add_argument("--labels", required=True, help="JSON-lines output, appended, resumable")
+    lb.add_argument("--timeout", type=float, default=10)
+    lb.add_argument("--jobs", type=int, default=4)
+    lb.add_argument("--tt-bits", type=int, default=24)
+    lb.add_argument("--limit", type=int, default=0)
+    lb.add_argument("--seed", type=int, default=1)
+    tr = sub.add_parser("transfer", help="translate a Black certificate onto an R x C board")
+    tr.add_argument("cert")
+    tr.add_argument("R", type=int)
+    tr.add_argument("C", type=int)
+    tr.add_argument("--shift", required=True, help="DROW,DCOL")
+    tr.add_argument("--dir", required=True)
+    tr.add_argument("--out", help="also write a one-node certificate citing the result here")
+    tr.add_argument("--sym", type=int, default=0, help="source-board symmetry index (0-7) applied before the shift")
+    sh = sub.add_parser("shrink")
+    sh.add_argument("cert")
+    sh.add_argument("--out", required=True)
+    a = ap.parse_args()
+    return {"white": cmd_white, "black": cmd_black, "reps": cmd_reps, "merge": cmd_merge, "info": cmd_info,
+            "kappa": cmd_kappa, "vcf": cmd_vcf, "selfplay": cmd_selfplay,
+            "frontier": cmd_frontier, "lam": cmd_lam,
+            "shrink": cmd_shrink, "transfer": cmd_transfer, "root": cmd_root, "solve": cmd_solve,
+            "label": cmd_label, "bfs": cmd_bfs}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
